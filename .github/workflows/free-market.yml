@@ -1,0 +1,158 @@
+name: Refresh Maverick market site
+
+on:
+  schedule:
+    - cron: "0 23 * * *"
+  workflow_dispatch:
+    inputs:
+      use_seed:
+        description: "Seed the first site from its verified bundled public snapshot"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maverick-market-pages
+  cancel-in-progress: false
+
+jobs:
+  refresh-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      market_date: ${{ steps.snapshot.outputs.market_date }}
+      news_updated_at: ${{ steps.snapshot.outputs.news_updated_at }}
+      news_items: ${{ steps.snapshot.outputs.news_items }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Check out private market source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: bi8bo9879nsdd/maverick-market
+          ref: main
+          path: source
+          ssh-key: ${{ secrets.MAVERICK_SOURCE_READ_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install market-sync dependencies
+        run: python -m pip install --disable-pip-version-check --no-input -r source/requirements.txt
+
+      - name: Restore the last successful public snapshot
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/maverick-market-cache
+          key: maverick-public-data-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            maverick-public-data-v1-
+
+      - name: Refresh market data and build the public site
+        env:
+          USE_SEED: ${{ inputs.use_seed }}
+        run: |
+          args=(--source-root source --cache-dir "${{ runner.temp }}/maverick-market-cache")
+          if [[ "$USE_SEED" == "true" ]]; then args+=(--use-seed); fi
+          python source/ci/daily_release.py "${args[@]}"
+
+      - name: Read public snapshot metadata
+        id: snapshot
+        env:
+          OUTPUT_DIR: ${{ runner.temp }}/maverick-site-dist
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          metadata = json.loads((Path(os.environ["OUTPUT_DIR"]) / "data/public-status.json").read_text())
+          outputs = {
+              "market_date": metadata["snapshot_as_of"],
+              "news_updated_at": metadata["news_updated_at"],
+              "news_items": metadata["news_items"],
+          }
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
+              for key, value in outputs.items():
+                  if value is None:
+                      raise ValueError(f"Missing {key} in public snapshot metadata")
+                  handle.write(f"{key}={value}\n")
+          PY
+
+      - name: Prepare GitHub Pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
+
+      - name: Add Pages root marker
+        run: touch "${{ runner.temp }}/maverick-site-dist/.nojekyll"
+
+      - name: Upload the public site
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: ${{ runner.temp }}/maverick-site-dist
+          retention-days: 1
+
+      - name: Publish the Pages site
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+        with:
+          artifact_name: github-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+  record-public-refresh:
+    needs: refresh-and-deploy
+    if: success()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the public site repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          path: public
+
+      - name: Record public snapshot dates
+        working-directory: public
+        env:
+          MARKET_DATE: ${{ needs.refresh-and-deploy.outputs.market_date }}
+          NEWS_UPDATED_AT: ${{ needs.refresh-and-deploy.outputs.news_updated_at }}
+          NEWS_ITEMS: ${{ needs.refresh-and-deploy.outputs.news_items }}
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+
+          metadata = {
+              "deployed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "market_date": os.environ["MARKET_DATE"],
+              "news_updated_at": os.environ["NEWS_UPDATED_AT"],
+              "news_items": int(os.environ["NEWS_ITEMS"]),
+              "schedule": {"time": "07:00", "timezone": "Asia/Shanghai"},
+          }
+          Path("market-refresh.json").write_text(
+              json.dumps(metadata, ensure_ascii=False, separators=(",", ":")) + "\n",
+              encoding="utf-8",
+          )
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add market-refresh.json
+          if git diff --cached --quiet; then
+            echo "Snapshot manifest is unchanged."
+          else
+            git commit -m "Update public market refresh manifest"
+            git push origin HEAD:main
+          fi
