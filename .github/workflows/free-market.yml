@@ -60,6 +60,7 @@ jobs:
       - name: Refresh market data and build the public site
         env:
           USE_SEED: ${{ inputs.use_seed }}
+          MAVERICK_EDGE_ORIGIN: ${{ vars.MAVERICK_EDGE_ORIGIN }}
         run: |
           args=(--source-root source --cache-dir "${{ runner.temp }}/maverick-market-cache")
           if [[ "$USE_SEED" == "true" ]]; then args+=(--use-seed); fi
