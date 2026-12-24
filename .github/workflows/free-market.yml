@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       use_seed:
-        description: "Seed the first site from its verified bundled public snapshot"
+        description: "Manual recovery from a verified current public snapshot"
         required: false
         type: boolean
         default: false
@@ -46,7 +46,7 @@ jobs:
               start -= timedelta(days=1)
           file = Path("market-refresh.json")
           last = json.loads(file.read_text()) if file.is_file() else {}
-          done = (last.get("verified_symbols", 0) > 0 and last.get("deployed_at")
+          done = (last.get("verified_symbols", 0) > 0 and last.get("disclosures_ready") and last.get("deployed_at")
                   and datetime.fromisoformat(last["deployed_at"]) >= start)
           refresh = os.environ["GITHUB_EVENT_NAME"] != "schedule" or not done
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
@@ -65,6 +65,7 @@ jobs:
       latest_news_at: ${{ steps.snapshot.outputs.latest_news_at }}
       verified_symbols: ${{ steps.snapshot.outputs.verified_symbols }}
       research_as_of: ${{ steps.snapshot.outputs.research_as_of }}
+      disclosures_ready: ${{ steps.snapshot.outputs.disclosures_ready }}
     permissions:
       contents: read
       pages: write
@@ -136,6 +137,7 @@ jobs:
               "latest_news_at": metadata["latest_news_at"],
               "verified_symbols": metadata["verified_symbols"],
               "research_as_of": metadata["research_as_of"],
+              "disclosures_ready": str(metadata["disclosures_ready"]).lower(),
           }
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as handle:
               for key, value in outputs.items():
@@ -187,6 +189,7 @@ jobs:
           LATEST_NEWS_AT: ${{ needs.refresh-and-deploy.outputs.latest_news_at }}
           VERIFIED_SYMBOLS: ${{ needs.refresh-and-deploy.outputs.verified_symbols }}
           RESEARCH_AS_OF: ${{ needs.refresh-and-deploy.outputs.research_as_of }}
+          DISCLOSURES_READY: ${{ needs.refresh-and-deploy.outputs.disclosures_ready }}
         run: |
           python - <<'PY'
           from datetime import datetime, timezone
@@ -202,6 +205,7 @@ jobs:
               "latest_news_at": os.environ["LATEST_NEWS_AT"],
               "verified_symbols": int(os.environ["VERIFIED_SYMBOLS"]),
               "research_as_of": os.environ["RESEARCH_AS_OF"],
+              "disclosures_ready": os.environ["DISCLOSURES_READY"] == "true",
               "schedule": {"time": "06:43", "retry": "09:17", "timezone": "Asia/Shanghai"},
           }
           Path("market-refresh.json").write_text(
